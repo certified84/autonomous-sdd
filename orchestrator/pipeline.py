@@ -1,7 +1,6 @@
-"""Slack → tasks → ClickUp ingestion (Phase 1) as callable functions.
+"""Slack → tasks → ClickUp ingestion + code/review/PR execution.
 
-These are the same functions from `slack_to_clickup.ipynb`, extracted so both
-the notebook and the LangGraph orchestrator import from one source of truth.
+Single source of truth for both the notebook and the LangGraph orchestrator.
 """
 from __future__ import annotations
 
@@ -17,10 +16,12 @@ from typing import Optional
 import httpx
 from dotenv import load_dotenv
 from git import GitCommandError, Repo
-from litellm import completion
 from pydantic import BaseModel, Field
 from slack_sdk import WebClient
 from slack_sdk.errors import SlackApiError
+from slack_sdk.http_retry.builtin_handlers import RateLimitErrorRetryHandler
+
+from .observability import event, error, tracked_completion
 
 load_dotenv()
 
@@ -38,6 +39,10 @@ REPO_BASE_DIR = Path(os.getenv("REPO_BASE_DIR", "./agent-workspace"))
 LLM_MODEL = os.getenv("GEMINI_MODEL") or os.getenv("OLLAMA_MODEL") or "ollama/qwen2.5:7b"
 CODER_MODEL = os.getenv("CODER_MODEL") or LLM_MODEL
 REVIEWER_MODEL = os.getenv("REVIEWER_MODEL") or CODER_MODEL
+
+MAX_TASK_RETRIES = int(os.getenv("MAX_TASK_RETRIES", "2"))
+MIN_TASK_DESC_CHARS = 20
+AIDER_MAP_TOKENS = int(os.getenv("AIDER_MAP_TOKENS", "2048"))
 
 REPO_BASE_DIR.mkdir(parents=True, exist_ok=True)
 STATE_PATH = Path("state.json")
@@ -61,13 +66,44 @@ TEST_CMDS = {
 # ─── State persistence ─────────────────────────────────────────────
 def load_state() -> dict:
     if STATE_PATH.exists():
-        return json.loads(STATE_PATH.read_text())
-    return {"last_slack_ts": None, "seen_slack_ts": []}
+        s = json.loads(STATE_PATH.read_text())
+    else:
+        s = {}
+    s.setdefault("last_slack_ts", None)
+    s.setdefault("seen_slack_ts", [])
+    s.setdefault("task_retries", {})   # {task_id: count}
+    s.setdefault("blocked_tasks", [])  # tasks that hit MAX_TASK_RETRIES
+    return s
 
 
 def save_state(state: dict) -> None:
     state["seen_slack_ts"] = list(dict.fromkeys(state.get("seen_slack_ts", [])))[-500:]
     STATE_PATH.write_text(json.dumps(state, indent=2))
+
+
+def get_retry_count(task_id: str) -> int:
+    return int(load_state().get("task_retries", {}).get(task_id, 0))
+
+
+def increment_retry(task_id: str) -> int:
+    s = load_state()
+    s["task_retries"][task_id] = int(s["task_retries"].get(task_id, 0)) + 1
+    if s["task_retries"][task_id] >= MAX_TASK_RETRIES and task_id not in s["blocked_tasks"]:
+        s["blocked_tasks"].append(task_id)
+    save_state(s)
+    return s["task_retries"][task_id]
+
+
+def is_blocked(task_id: str) -> bool:
+    return task_id in load_state().get("blocked_tasks", [])
+
+
+def clear_retries(task_id: str) -> None:
+    s = load_state()
+    s["task_retries"].pop(task_id, None)
+    if task_id in s["blocked_tasks"]:
+        s["blocked_tasks"].remove(task_id)
+    save_state(s)
 
 
 # ─── Task model ────────────────────────────────────────────────────
@@ -82,10 +118,18 @@ class Task(BaseModel):
 
 
 # ─── Slack ─────────────────────────────────────────────────────────
+def _slack_client() -> WebClient:
+    """WebClient with automatic retry on 429s."""
+    return WebClient(
+        token=SLACK_BOT_TOKEN,
+        retry_handlers=[RateLimitErrorRetryHandler(max_retry_count=3)],
+    )
+
+
 def fetch_slack_messages(hours_back: int = 24, limit: int = 200,
                          oldest_ts: Optional[str] = None,
                          skip_ts: Optional[set[str]] = None) -> list[dict]:
-    client = WebClient(token=SLACK_BOT_TOKEN)
+    client = _slack_client()
     oldest = oldest_ts or str(
         (datetime.now(timezone.utc) - timedelta(hours=hours_back)).timestamp()
     )
@@ -157,8 +201,8 @@ def extract_tasks(messages: list[dict], model: str = LLM_MODEL) -> list[Task]:
         lines.append(f"[{m['user']} | {m.get('ts','?')}] {m['text']}")
         for r in m.get("thread_replies", []):
             lines.append(f"  - [{r['user']}] {r['text']}")
-    resp = completion(
-        model=model,
+    resp = tracked_completion(
+        model=model, purpose="extract",
         messages=[
             {"role": "system", "content": EXTRACTOR_PROMPT},
             {"role": "user", "content": "Slack messages:\n\n" + "\n".join(lines)},
@@ -176,6 +220,7 @@ def extract_tasks(messages: list[dict], model: str = LLM_MODEL) -> list[Task]:
     try:
         data = json.loads(raw)
     except json.JSONDecodeError:
+        error("extract.parse_failed", raw=raw[:400])
         return []
     if isinstance(data, dict):
         for v in data.values():
@@ -193,6 +238,26 @@ def extract_tasks(messages: list[dict], model: str = LLM_MODEL) -> list[Task]:
         except Exception:
             continue
     return out
+
+
+# ─── Task quality gate ────────────────────────────────────────────
+FORBIDDEN_HINTS = re.compile(
+    r"(?i)\b(prod(uction)?\s+(db|database|secret)s?|"
+    r"aws\s+key|api\s+secret|password\s+for)\b"
+)
+
+
+def validate_task(task: dict) -> tuple[bool, str]:
+    """Pre-flight check before spending LLM budget. Returns (ok, reason)."""
+    title = (task.get("name") or "").strip()
+    desc = (task.get("description") or "").strip()
+    if not title:
+        return False, "empty title"
+    if len(desc) < MIN_TASK_DESC_CHARS:
+        return False, f"description too short (<{MIN_TASK_DESC_CHARS} chars)"
+    if FORBIDDEN_HINTS.search(f"{title}\n{desc}"):
+        return False, "task references production secrets/credentials"
+    return True, "ok"
 
 
 # ─── ClickUp ──────────────────────────────────────────────────────
@@ -222,6 +287,7 @@ def upload_to_clickup(tasks: list[Task]) -> list[dict]:
                        "tags": ["agent-generated"]}
             resp = client.post(url, headers=headers, json=payload)
             if resp.status_code >= 300:
+                error("clickup.create_failed", status=resp.status_code, body=resp.text[:400])
                 continue
             created.append(resp.json())
             if t.source_ts:
@@ -242,11 +308,12 @@ def get_pending_clickup_tasks() -> list[dict]:
                           headers={"Authorization": CLICKUP_TOKEN},
                           params={"archived": "false", "order_by": "created", "reverse": "false"})
         resp.raise_for_status()
+    blocked = set(load_state().get("blocked_tasks", []))
     pending = []
     for t in resp.json().get("tasks", []):
         status = (t.get("status") or {}).get("status", "").lower()
         tags = {tag.get("name") for tag in t.get("tags", [])}
-        if status in OPEN_STATUSES and "agent-generated" in tags:
+        if status in OPEN_STATUSES and "agent-generated" in tags and t["id"] not in blocked:
             pending.append(t)
     return pending
 
@@ -332,6 +399,18 @@ def _detect_stack(repo_path: Path) -> str:
     return "unknown"
 
 
+def _list_test_files(repo_path: Path) -> list[str]:
+    """Enumerate existing test files so reviewer can detect deletions."""
+    patterns = ("**/*.test.*", "**/*.spec.*", "**/test_*.py", "**/tests/**/*.py",
+                "**/*_test.go", "**/tests/*.rs")
+    out: set[str] = set()
+    for pat in patterns:
+        for p in repo_path.glob(pat):
+            if p.is_file() and ".git" not in p.parts:
+                out.add(str(p.relative_to(repo_path)))
+    return sorted(out)
+
+
 def _aider_env() -> dict:
     env = os.environ.copy()
     if os.getenv("GEMINI_API_KEY"):
@@ -354,6 +433,7 @@ def _build_aider_message(task: dict, stack: str) -> str:
         "",
         "## Tests (required)",
         f"- Write tests for every new behavior{stack_note}.",
+        "- Do not delete existing tests.",
         "- Run the test suite; do not finish until it is green.",
     ]
     return "\n".join(parts)
@@ -368,26 +448,42 @@ def run_coding_agent(repo_path: Path, task: dict, model: str = CODER_MODEL) -> b
                       (f"ollama_chat/{name}" if provider == "ollama" else name)
     else:
         aider_model = model
-    cmd = ["aider", "--model", aider_model, "--yes-always",
-           "--no-auto-commits", "--no-check-update", "--no-analytics",
-           "--auto-test", "--message", message]
+    cmd = [
+        "aider", "--model", aider_model,
+        "--yes-always", "--no-auto-commits",
+        "--no-check-update", "--no-analytics",
+        "--auto-test",
+        "--map-tokens", str(AIDER_MAP_TOKENS),
+        "--map-refresh", "auto",
+        "--message", message,
+    ]
     test_cmd = TEST_CMDS.get(stack)
     if test_cmd:
         cmd += ["--test-cmd", test_cmd]
+    event("coder.start", task_id=task.get("id"), model=aider_model, stack=stack)
     result = subprocess.run(cmd, cwd=repo_path, capture_output=True, text=True,
                             timeout=1800, env=_aider_env())
     if result.returncode != 0:
+        error("coder.failed", task_id=task.get("id"), stderr=result.stderr[-1000:])
         return False
     repo = Repo(repo_path)
     if repo.is_dirty(untracked_files=True):
         repo.git.add(A=True)
         repo.git.commit("-m", f"agent: {task['name']}")
+        event("coder.committed", task_id=task.get("id"))
         return True
+    event("coder.no_changes", task_id=task.get("id"))
     return False
 
 
 # ─── Reviewer ─────────────────────────────────────────────────────
 REVIEWER_PROMPT = """You are a senior code reviewer. Independently evaluate the diff below.
+
+Do NOT assume the coder was right. Actively check for:
+- Missing tests for new behavior.
+- Deleted or weakened existing tests (compare "existing tests" list vs diff).
+- Broken imports, half-implemented functions, obvious correctness bugs.
+- Security issues (leaked secrets, injection, unsanitized input).
 
 Respond ONLY with JSON:
 {"verdict": "approve" | "request_changes" | "reject",
@@ -416,11 +512,16 @@ def review_changes(repo_path: Path, task: dict, base_branch: str,
     stack = _detect_stack(repo_path)
     passed, output = _run_tests(repo_path, stack)
     diff = _get_diff(repo_path, base_branch)[:30000]
-    user_msg = (f"# Task\n{task.get('name','')}\n\n{task.get('description','')}\n\n"
-                f"# Test results\nPassed: {passed}\n\n```\n{output}\n```\n\n"
-                f"# Diff\n```diff\n{diff}\n```")
-    resp = completion(
-        model=model,
+    existing_tests = _list_test_files(repo_path)
+    user_msg = (
+        f"# Task\n{task.get('name','')}\n\n{task.get('description','')}\n\n"
+        f"# Existing tests (pre-diff, do not delete)\n"
+        + ("\n".join(f"- {t}" for t in existing_tests) or "(none)") + "\n\n"
+        f"# Test results\nPassed: {passed}\n\n```\n{output}\n```\n\n"
+        f"# Diff\n```diff\n{diff}\n```"
+    )
+    resp = tracked_completion(
+        model=model, purpose="review", task_id=task.get("id"),
         messages=[{"role": "system", "content": REVIEWER_PROMPT},
                   {"role": "user", "content": user_msg}],
         temperature=0.1,
@@ -441,6 +542,8 @@ def review_changes(repo_path: Path, task: dict, base_branch: str,
         verdict = {"verdict": "request_changes",
                    "reason": "Tests failed",
                    "issues": [output[-500:]]}
+    event("review.verdict", task_id=task.get("id"),
+          verdict=verdict.get("verdict"), reason=verdict.get("reason"))
     return verdict
 
 
@@ -452,8 +555,31 @@ def apply_reviewer_feedback(repo_path: Path, task: dict, verdict: dict) -> bool:
 
 
 # ─── PR + notify ──────────────────────────────────────────────────
+def find_existing_pr(repo_path: Path, branch: str) -> Optional[str]:
+    """Return URL of an already-open PR for `branch`, or None."""
+    result = subprocess.run(
+        ["gh", "pr", "list", "--head", branch, "--state", "open",
+         "--json", "url", "--limit", "1"],
+        cwd=repo_path, capture_output=True, text=True,
+    )
+    if result.returncode != 0:
+        return None
+    try:
+        items = json.loads(result.stdout or "[]")
+        return items[0]["url"] if items else None
+    except (json.JSONDecodeError, KeyError, IndexError):
+        return None
+
+
 def open_pr(repo_path: Path, branch: str, base_branch: str, task: dict) -> Optional[str]:
     _git_push(repo_path, "--set-upstream", "origin", branch)
+
+    # Idempotent: reuse an already-open PR if one exists for this branch
+    existing = find_existing_pr(repo_path, branch)
+    if existing:
+        event("pr.reused", task_id=task.get("id"), url=existing)
+        return existing
+
     body = (f"{task.get('description','')}\n\n---\n"
             f"ClickUp: {task.get('url','')}\n"
             f"Generated by programbot.")
@@ -463,20 +589,24 @@ def open_pr(repo_path: Path, branch: str, base_branch: str, task: dict) -> Optio
         cwd=repo_path, capture_output=True, text=True,
     )
     if result.returncode != 0:
+        error("pr.create_failed", task_id=task.get("id"), stderr=result.stderr[-500:])
         return None
-    return result.stdout.strip().splitlines()[-1]
+    url = result.stdout.strip().splitlines()[-1]
+    event("pr.created", task_id=task.get("id"), url=url)
+    return url
 
 
 def notify_owner(task: dict, pr_url: Optional[str], success: bool, note: str = "") -> None:
     if not SLACK_OWNER_USER_ID:
         return
-    client = WebClient(token=SLACK_BOT_TOKEN)
+    client = _slack_client()
     dm = client.conversations_open(users=SLACK_OWNER_USER_ID)
     icon = "OK" if success else "WARN"
     text = f"[{icon}] *{task['name']}*\nClickUp: {task.get('url','n/a')}\nPR: {pr_url or 'not opened'}\n"
     if note:
         text += f"\n_{note}_"
     client.chat_postMessage(channel=dm["channel"]["id"], text=text)
+    event("notify.sent", task_id=task.get("id"), success=success)
 
 
 # ─── Repo routing ────────────────────────────────────────────────
@@ -497,4 +627,6 @@ def ingest_pipeline(hours_back: int = 24) -> dict:
                                 skip_ts=set(state["seen_slack_ts"]))
     tasks = extract_tasks(msgs)
     created = upload_to_clickup(tasks)
-    return {"messages": len(msgs), "tasks": len(tasks), "created": len(created)}
+    result = {"messages": len(msgs), "tasks": len(tasks), "created": len(created)}
+    event("ingest.done", **result)
+    return result

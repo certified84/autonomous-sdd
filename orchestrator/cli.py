@@ -1,11 +1,13 @@
 """CLI entry point.
 
 Usage:
-    py -3 -m orchestrator.cli run             # full daily cycle
-    py -3 -m orchestrator.cli ingest          # just Slack -> ClickUp
-    py -3 -m orchestrator.cli process-one     # process next pending task
-    py -3 -m orchestrator.cli resume <task>   # resume a crashed task
-    py -3 -m orchestrator.cli status <task>   # peek at a task's checkpoint
+    py -3 -m orchestrator.cli run              # full daily cycle
+    py -3 -m orchestrator.cli ingest           # just Slack -> ClickUp
+    py -3 -m orchestrator.cli process-one      # process next pending task
+    py -3 -m orchestrator.cli resume <task>    # resume a crashed task
+    py -3 -m orchestrator.cli status <task>    # peek at a task's checkpoint
+    py -3 -m orchestrator.cli unblock <task>   # clear retry counter + unblock
+    py -3 -m orchestrator.cli blocked          # list blocked tasks
 """
 from __future__ import annotations
 
@@ -37,8 +39,6 @@ def process_one() -> None:
 @app.command()
 def resume(task_id: str) -> None:
     """Resume a task from its last checkpoint."""
-    # We still need the task payload for nodes that reference state["task"];
-    # if the checkpoint has it, LangGraph won't need us to pass it again.
     pending = {t["id"]: t for t in p.get_pending_clickup_tasks()}
     task = pending.get(task_id, {"id": task_id, "name": "(resumed)"})
     print(json.dumps(process_task_graph(task, resume=True), indent=2, default=str))
@@ -52,6 +52,23 @@ def status(task_id: str) -> None:
         print(f"No checkpoint for task:{task_id}")
         return
     print(json.dumps(snap, indent=2, default=str))
+
+
+@app.command()
+def unblock(task_id: str) -> None:
+    """Clear retry counter and remove a task from the blocked list."""
+    p.clear_retries(task_id)
+    print(f"Unblocked {task_id}")
+
+
+@app.command()
+def blocked() -> None:
+    """List currently blocked task IDs and their retry counts."""
+    s = p.load_state()
+    print(json.dumps({
+        "blocked": s.get("blocked_tasks", []),
+        "retries": s.get("task_retries", {}),
+    }, indent=2))
 
 
 @app.command()

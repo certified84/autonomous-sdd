@@ -7,7 +7,9 @@
 state.json
 agent-checkpoints.sqlite
 agent-checkpoints.sqlite-*
+agent-run.lock
 agent-workspace/
+logs/
 
 # Python
 __pycache__/
