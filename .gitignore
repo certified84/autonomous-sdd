@@ -5,6 +5,8 @@
 
 # Agent state
 state.json
+agent-checkpoints.sqlite
+agent-checkpoints.sqlite-*
 agent-workspace/
 
 # Python
